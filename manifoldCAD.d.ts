@@ -37,6 +37,43 @@ export declare abstract class BaseGLTFNode {
      */
     rotation?: Vec3 | ((t: number) => Vec3);
     scale?: Vec3 | ((t: number) => Vec3);
+    /**
+     * Operations added by `translate()` and `rotate()`, in order.
+     * Replaced rather than changed, so clones never share additions.
+     * @internal
+     */
+    transforms: ReadonlyArray<{
+        type: 'translate' | 'rotate';
+        value: Vec3 | ((t: number) => Vec3);
+    }>;
+    /**
+     * Move this node, after its `scale`, `rotation`, `translation` and any
+     * earlier `translate()` or `rotate()` calls.
+     *
+     * Pass a function of time to animate the move, as with the `translation`
+     * property.  Calls can be chained, and are applied in the order they are
+     * made, just like `Manifold.translate()` and `Manifold.rotate()`:
+     *
+     * ```js
+     * // Spin a planet on its axis, place it, then orbit it around the origin.
+     * planet.rotate(t => [0, 0, -720 * t])
+     *     .translate([20, 0, 0])
+     *     .rotate(t => [0, 0, 360 * t]);
+     * ```
+     *
+     * @param translation [X, Y, Z], or a function from time to [X, Y, Z].
+     */
+    translate(translation: Vec3 | ((t: number) => Vec3)): this;
+    /**
+     * Rotate this node about the origin of its parent, after its `scale`,
+     * `rotation`, `translation` and any earlier `translate()` or `rotate()`
+     * calls.  Angles are in degrees, applied like the `rotation` property.
+     *
+     * Pass a function of time to animate the rotation.  See `translate()`.
+     *
+     * @param rotation [X, Y, Z] degrees, or a function from time to [X, Y, Z].
+     */
+    rotate(rotation: Vec3 | ((t: number) => Vec3)): this;
     constructor(parent?: BaseGLTFNode);
     get parent(): BaseGLTFNode | undefined;
     /**
@@ -408,6 +445,13 @@ export declare class CrossSection {
     area(): number;
 
     /**
+     * Returns the centroid of the CrossSection's area. It is NaN if the
+     * CrossSection is empty or has no area beyond rounding error.
+     * @group Information
+     */
+    centroid(): Vec2;
+
+    /**
      * Returns the winding number of this CrossSection around each of the given
      * points: 1 for points inside and 0 for points outside, including in holes.
      * A point on or within rounding of the boundary may give either value. A
@@ -499,10 +543,10 @@ export declare type ErrorStatus = 'NoError'|'NonFiniteVertex'|'NotManifold'|
  * Observe and control a long-running Manifold evaluation. Attach to a
  * Manifold via Manifold.withContext(); the next eager op invoked on the
  * result (status(), withPrecision(), getPrecision(), one of the refine*
- * family, hull(), or minkowskiSum() / minkowskiDifference()) snapshots the ctx
- * and reports progress / observes cancellation through it. Deferred ops
- * (Boolean, transforms, batch ops) ignore any attached ctx. Safe to read/write
- * from any thread/worker.
+ * family, hull(), convexDecomposition(), or minkowskiSum() /
+ * minkowskiDifference()) snapshots the ctx and reports progress / observes
+ * cancellation through it. Deferred ops (Boolean, transforms, batch ops) ignore
+ * any attached ctx. Safe to read/write from any thread/worker.
  *
  * Cancellation is permanent for a Manifold: once cancelled and detected,
  * the Manifold's status becomes 'Cancelled' and stays 'Cancelled'. The eager
@@ -1329,7 +1373,8 @@ export declare class Manifold {
     // Convex Hulls
 
     /**
-     * Compute the convex hull of all points in this Manifold.
+     * Compute the convex hull of all points in this Manifold. Its vertices keep
+     * their properties.
      *
      * @group Convex Hull
      */
@@ -1338,11 +1383,34 @@ export declare class Manifold {
     /**
      * Compute the convex hull of all points contained within a set of Manifolds
      * and point vectors. The hull uses the smallest precision among the
-     * non-empty input Manifolds.
+     * non-empty input Manifolds. Without point vectors, the vertices keep their
+     * properties.
      *
      * @group Convex Hull
      */
     static hull(points: readonly(Manifold|Vec3)[]): Manifold;
+
+    /**
+     * Split this Manifold into convex pieces, by cutting it along planes through
+     * its concave edges. The pieces do not overlap and together fill the same
+     * space, to within epsilon. They have no properties, and their number is not
+     * necessarily the fewest possible.
+     *
+     * The surface should not cross itself by more than epsilon. The pieces are
+     * still convex if it does, but there they can overlap, fill too much or
+     * leave parts out.
+     *
+     * An exact decomposition of a curved concave surface needs about one piece
+     * for each of its facets. A tolerance gives far fewer pieces, by letting each
+     * one be the convex hull of a part that is only nearly convex.
+     *
+     * @param tolerance How far the pieces may extend beyond the surface of this
+     * Manifold. They then overlap each other as well. They always cover all of
+     * it. The default gives an exact decomposition.
+     *
+     * @group Convex Hull
+     */
+    convexDecomposition(tolerance?: number): Manifold[];
 
     // Topological Operations
 
@@ -1446,6 +1514,15 @@ export declare class Manifold {
     volume(): number;
 
     /**
+     * Returns the centroid of the manifold's volume, which is the center of mass
+     * if the density is even. It is NaN if the manifold is empty or has no volume
+     * beyond rounding error.
+     *
+     * @group Measurement
+     */
+    centroid(): Vec3;
+
+    /**
      * Returns the minimum gap between two manifolds. Returns a float between
      * 0 and searchLength.
      *
@@ -1503,8 +1580,8 @@ export declare class Manifold {
      * Returns a copy of this Manifold with the given ExecutionContext attached.
      * The attachment is consumed by the next eager op invoked on the result:
      * status(), withPrecision() or getPrecision() for a deferred CSG tree,
-     * refine() / refineToLength() / refineToTolerance(), hull(), or
-     * minkowskiSum() / minkowskiDifference().
+     * refine() / refineToLength() / refineToTolerance(), hull(),
+     * convexDecomposition(), or minkowskiSum() / minkowskiDifference().
      * Deferred ops (Boolean operators, transforms, batch ops) ignore any
      * attached ctx and produce a result with no attached ctx. See
      * ExecutionContext for the full model.
@@ -1980,9 +2057,12 @@ export declare const MIN_RELATIVE_PRECISION: number;
  * debugging as it allows you to see objects that may be hidden in the interior
  * of the result. Multiple objects marked `only()` will all be shown.
  *
- * @param manifold The object to show - returned for chaining.
+ * A `GLTFNode` is kept along with everything below it, and a `CrossSection`
+ * wherever it is displayed.
+ *
+ * @param target The object to show - returned for chaining.
  */
-export declare function only(manifold: Manifold): Manifold;
+export declare function only<T extends Manifold | CrossSection | BaseGLTFNode>(target: T): T;
 
 export declare type Polygons = SimplePolygon|SimplePolygon[];
 
@@ -2110,9 +2190,12 @@ export declare function setMorphStart(manifold: Manifold, func: (v: Vec3) => voi
  * will allow you find the object even if it doesn't currently intersect the
  * result.
  *
- * @param manifold The object to show - returned for chaining.
+ * A `GLTFNode` is highlighted along with everything below it, and a
+ * `CrossSection` wherever it is displayed.
+ *
+ * @param target The object to show - returned for chaining.
  */
-export declare function show(manifold: Manifold): Manifold;
+export declare function show<T extends Manifold | CrossSection | BaseGLTFNode>(target: T): T;
 
 export declare type SimplePolygon = Vec2[];
 
