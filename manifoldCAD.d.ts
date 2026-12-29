@@ -204,6 +204,20 @@ export declare class CrossSection {
      */
     revolve(quality?: CircularQuality, revolveDegrees?: number): Manifold;
 
+    /**
+     * The space that this cross-section passes through while it moves along a
+     * path. Throws a ManifoldError with code 'InvalidConstruction' if a pose or a
+     * vertex is not finite.
+     *
+     * Between two poses each vert moves in a straight line, so use enough of them
+     * for turns.
+     *
+     * @param path The poses in order, of which the Z-axis is not used. For a
+     *     closed loop, repeat the first one at the end.
+     * @group Transformations
+     */
+    sweep(path: readonly Readonly<Mat4>[]): Manifold;
+
     // Transformations
 
     /**
@@ -543,10 +557,10 @@ export declare type ErrorStatus = 'NoError'|'NonFiniteVertex'|'NotManifold'|
  * Observe and control a long-running Manifold evaluation. Attach to a
  * Manifold via Manifold.withContext(); the next eager op invoked on the
  * result (status(), withPrecision(), getPrecision(), one of the refine*
- * family, hull(), convexDecomposition(), or minkowskiSum() /
- * minkowskiDifference()) snapshots the ctx and reports progress / observes
- * cancellation through it. Deferred ops (Boolean, transforms, batch ops) ignore
- * any attached ctx. Safe to read/write from any thread/worker.
+ * family, hull(), convexDecomposition(), minkowskiSum() /
+ * minkowskiDifference(), or sweep()) snapshots the ctx and reports progress /
+ * observes cancellation through it. Deferred ops (Boolean, transforms, batch
+ * ops) ignore any attached ctx. Safe to read/write from any thread/worker.
  *
  * Cancellation is permanent for a Manifold: once cancelled and detected,
  * the Manifold's status becomes 'Cancelled' and stays 'Cancelled'. The eager
@@ -648,7 +662,7 @@ export declare function getGLTFNodes(): BaseGLTFNode[];
  * @inline
  * @internal
  */
-export declare type GLTFAttribute = 'POSITION' | 'NORMAL' | 'TANGENT' | 'TEXCOORD_0' | 'TEXCOORD_1' | 'COLOR_0' | 'JOINTS_0' | 'WEIGHTS_0' | 'SKIP_1' | 'SKIP_2' | 'SKIP_3' | 'SKIP_4';
+export declare type GLTFAttribute = 'POSITION' | 'NORMAL' | 'TANGENT' | 'TEXCOORD_0' | 'TEXCOORD_1' | 'COLOR_0' | 'JOINTS_0' | 'WEIGHTS_0' | 'SKIP_1' | 'SKIP_2' | 'SKIP_3' | 'SKIP_4' | `TEXCOORD_${number}` | `COLOR_${number}` | `_${string}`;
 
 /**
  * Define a material using the glTF metallic-roughness physically-based
@@ -678,7 +692,14 @@ export declare interface GLTFMaterial {
      * normals follow the surface.
      *
      * Some properties such as `TEXCOORD_0` or `COLOR_0` may be set when importing
-     * a model that has a texture or material.
+     * a model that has a texture or material. An imported model also keeps its
+     * other floating point attributes, such as `TEXCOORD_2`, `COLOR_1` or
+     * application-specific ones like `_TEMPERATURE`, with as many channels as
+     * they have in the file. `manifold.listAttributes()` lists them.
+     *
+     * A name that starts with an underscore, such as `_MEAN_CURVATURE`, is
+     * exported as an application-specific attribute of one channel, or of as
+     * many channels as the manifold given to `setMaterial()` already has for it.
      *
      * When vertex property `COLOR_0` is specified, it will be multiplied
      * against {@link baseColorFactor}.
@@ -746,6 +767,12 @@ export declare interface GLTFMaterial {
      * @internal
      */
     sourceRunID?: number;
+    /**
+     * The number of channels of each attribute in {@link attributes} that does
+     * not have a fixed size, such as `TEXCOORD_2` or `_TEMPERATURE`.
+     * @internal
+     */
+    attributeWidths?: Record<string, number>;
     /**
      * Treat this material as double sided.
      * This is implied for translucent materials (`alpha < 1.0`) and
@@ -1352,6 +1379,62 @@ export declare class Manifold {
     minkowskiDifference(other: Manifold): Manifold;
 
     /**
+     * The space that this manifold passes through while it moves along a path.
+     *
+     * Between two poses each vert moves in a straight line, so use enough of them
+     * for turns. A large face that turns can reach a bit too far, so split it
+     * with refineToLength() first if that matters. If it only moves, the result
+     * is exact.
+     *
+     * Each point of the result has the properties of the point that came there,
+     * without normals.
+     *
+     * @param path The poses in order. Each can move, turn, scale and shear. A
+     *     scale of zero is fine, but a pose that mirrors throws an error with the
+     *     code InvalidConstruction. For a closed loop, repeat the first pose at
+     *     the end.
+     * @group Boolean
+     */
+    sweep(path: readonly Readonly<Mat4>[]): Manifold;
+
+    /**
+     * The space that this manifold passes through while it changes its shape.
+     *
+     * The function gives each vert its own way, so that a solid can bend, twist
+     * or turn into another one while it moves. It is called for each vert at the
+     * times 0, 1 / numSteps, ..., 1. In between each vert moves in a straight
+     * line, so use enough steps, and split large faces with refineToLength()
+     * first.
+     *
+     * Each point of the result has the properties of the point that came there,
+     * without normals.
+     *
+     * The result never overlaps itself, even if the function makes the solid do
+     * so for a while. Where that turns parts of it inside out, they also count as
+     * space that it passes through. Only if they are already inside out at time
+     * 0, some of the space there can be missing.
+     *
+     * @param numSteps The number of steps, at least one.
+     * @param warpFunc A function that modifies a given vertex position. It also
+     *     gets the time from 0 to 1. A solid that is inside out as a whole at one
+     *     of the times throws an error with the code InvalidConstruction.
+     * @group Boolean
+     */
+    sweep(numSteps: number, warpFunc: (vert: Vec3, time: number) => void):
+    Manifold;
+
+    /**
+     * Batch version of sweep() with a function. The callback is called once for
+     * each time. It receives a flat array of xyzxyz... (length = count * 3) and
+     * may modify it in-place.
+     * @group Boolean
+     */
+    sweepBatch(
+    numSteps: number,
+    warpFunc: (verts: Float64Array, count: number, time: number) => void):
+    Manifold;
+
+    /**
      * Returns the cross section of this object parallel to the X-Y plane at the
      * specified height. Using a height equal to the bottom
      * of the bounding box will return the bottom faces, while using a height
@@ -1581,7 +1664,7 @@ export declare class Manifold {
      * The attachment is consumed by the next eager op invoked on the result:
      * status(), withPrecision() or getPrecision() for a deferred CSG tree,
      * refine() / refineToLength() / refineToTolerance(), hull(),
-     * convexDecomposition(), or minkowskiSum() / minkowskiDifference().
+     * convexDecomposition(), minkowskiSum() / minkowskiDifference(), or sweep().
      * Deferred ops (Boolean operators, transforms, batch ops) ignore any
      * attached ctx and produce a result with no attached ctx. See
      * ExecutionContext for the full model.
@@ -1699,7 +1782,8 @@ export declare class Manifold {
  * example the Manifold constructor on an invalid mesh, cube() with a negative
  * size, or warp() when the result has a non-finite vertex. Queries throw for an
  * errored input. Booleans, transforms, trimByPlane(), withContext(), status()
- * and CrossSection operations other than extrude() and revolve() never throw.
+ * and CrossSection operations other than extrude(), revolve() and sweep() never
+ * throw.
  * A detected cancel throws with code 'Cancelled'. Its message is a short
  * description of the status.
  *
@@ -2155,7 +2239,19 @@ export declare function segmentsFor(radius: number, quality?: CircularQuality): 
  * If `material.attributes` is omitted, a shared registered attribute layout,
  * such as one from `importManifold()`, is kept when it matches all runs and
  * the mesh's property count. An explicit list, including `[]`, takes
- * precedence.
+ * precedence. In it, an attribute that the manifold already has, such as one
+ * from `listAttributes()`, keeps its number of channels. A new attribute
+ * whose name starts with an underscore takes one channel:
+ *
+ * ```js
+ * const curved = part.calculateCurvature(-1, part.numProp());
+ * export default setMaterial(curved, {
+ *   attributes: [...part.listAttributes().map(a => a.name), '_MEAN_CURVATURE'],
+ * });
+ * ```
+ *
+ * The list may not give a name twice, and a `TEXCOORD_n` or `COLOR_n` set in
+ * it needs every set of its kind numbered below it, as glTF requires.
  *
  * @param manifold The input object.
  * @param material A set of material properties to apply to this manifold.
@@ -2234,6 +2330,30 @@ export declare type Vec3 = [number, number, number];
 export declare function version(): Vec3;
 
 /**
+ * A vertex attribute of a Manifold, as listed by `listAttributes()`.
+ *
+ * @group Material
+ */
+export declare interface VertexAttribute {
+    /**
+     * The glTF attribute name, or `SKIP_1` for a channel that has no name.
+     */
+    name: GLTFAttribute;
+    /**
+     * The index of the first channel of this attribute, counted after the
+     * position, as in `numProp()`, `setProperties()` and
+     * `calculateCurvature()`. In `mesh = manifold.getMesh()`, whose
+     * `vertProperties` start each vertex with its x, y, z position, it reads
+     * `mesh.vertProperties[vert * mesh.numProp + 3 + channel]`.
+     */
+    channel: number;
+    /**
+     * The number of channels this attribute takes.
+     */
+    width: number;
+}
+
+/**
  * Include an imported model for visualization purposes.
  *
  * These nodes contain models that will be exported into the final GLTF
@@ -2262,3 +2382,30 @@ export declare class VisualizationGLTFNode extends BaseGLTFNode {
 }
 
 export { }
+
+// Methods that ManifoldCAD adds to manifold-3d classes.
+export declare interface Manifold {
+    /**
+     * List the vertex attributes of this manifold in channel order, after its
+     * position. Each entry gives the glTF attribute name, the index of its
+     * first channel counted after the position (as in `setProperties()`,
+     * while `getMesh().vertProperties` has it 3 channels later), and its
+     * number of channels. A channel without a name is listed as `SKIP_1`.
+     *
+     * ```js
+     * const part = await importManifold('part.glb');
+     * // [{name: 'NORMAL', channel: 0, width: 3},
+     * //  {name: '_TEMPERATURE', channel: 3, width: 1}]
+     * part.listAttributes();
+     * const temp = part.listAttributes().find(a => a.name === '_TEMPERATURE');
+     * const warmer =
+     *     part.setProperties(part.numProp(), (newProp, _, oldProp) => {
+     *       newProp.splice(0, oldProp.length, ...oldProp);
+     *       newProp[temp.channel] += 2;
+     *     });
+     * ```
+     *
+     * @group Properties
+     */
+    listAttributes(): VertexAttribute[];
+}
